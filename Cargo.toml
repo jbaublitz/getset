@@ -12,6 +12,7 @@ authors = [
 ]
 license = "MIT"
 edition = "2021"
+rust-version = "1.70"
 
 categories = ["development-tools::procedural-macro-helpers"]
 keywords = ["macro", "getter", "setter", "getters", "setters"]
