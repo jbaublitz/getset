@@ -80,8 +80,9 @@ fn parse_vis_str(s: &str, span: proc_macro2::Span) -> Visibility {
 // Helper function to parse visibility attribute
 pub fn parse_visibility(attr: Option<&Meta>, meta_name: &str) -> Option<Visibility> {
     let meta = attr?;
-    let Meta::NameValue(MetaNameValue { value, path, .. }) = meta else {
-        return None;
+    let (value, path) = match meta {
+        Meta::NameValue(MetaNameValue { value, path, .. }) => (value, path),
+        _ => return None,
     };
 
     if !path.is_ident(meta_name) {
