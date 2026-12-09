@@ -278,7 +278,7 @@ mod generate;
 // Temporary workaround for deprecation of proc-macro-error2. This will be fixed once
 // Diagnostic is stabilized upstream.
 thread_local! {
-    static ERROR_REPORTING: RefCell<Option<TokenStream2>> = const { RefCell::new(None) };
+    static ERROR_REPORTING: RefCell<Option<TokenStream2>> = RefCell::new(None);
 }
 
 fn wrap_panic<F>(input: TokenStream, f: F) -> TokenStream
