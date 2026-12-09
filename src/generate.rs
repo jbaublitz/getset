@@ -80,8 +80,9 @@ fn parse_vis_str(s: &str, span: proc_macro2::Span) -> Visibility {
 // Helper function to parse visibility attribute
 pub fn parse_visibility(attr: Option<&Meta>, meta_name: &str) -> Option<Visibility> {
     let meta = attr?;
-    let Meta::NameValue(MetaNameValue { value, path, .. }) = meta else {
-        return None;
+    let (value, path) = match meta {
+        Meta::NameValue(MetaNameValue { value, path, .. }) => (value, path),
+        _ => return None,
     };
 
     if !path.is_ident(meta_name) {
@@ -118,9 +119,9 @@ fn has_prefix_attr(f: &Field, params: &GenParams) -> bool {
                 || meta.path().is_ident("get_mut")
         })
         .as_ref()
-        .is_some_and(meta_has_prefix);
+        .map_or(false, meta_has_prefix);
 
-    let global_attr_has_prefix = params.global_attr.as_ref().is_some_and(meta_has_prefix);
+    let global_attr_has_prefix = params.global_attr.as_ref().map_or(false, meta_has_prefix);
 
     field_attr_has_prefix || global_attr_has_prefix
 }
