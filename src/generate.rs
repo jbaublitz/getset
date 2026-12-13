@@ -70,33 +70,45 @@ fn expr_to_string(expr: &Expr) -> Option<String> {
 }
 
 // Helper function to parse visibility
-fn parse_vis_str(s: &str, span: proc_macro2::Span) -> Visibility {
+fn parse_vis_str(s: &str, span: proc_macro2::Span) -> syn::Result<Visibility> {
     match syn::parse_str(s) {
-        Ok(vis) => vis,
-        Err(e) => abort!(span, "Invalid visibility found: {}", e),
+        Ok(vis) => Ok(vis),
+        Err(e) => Err(syn::Error::new(
+            span,
+            format!("Invalid visibility found: {}", e),
+        )),
     }
 }
 
 // Helper function to parse visibility attribute
-pub fn parse_visibility(attr: Option<&Meta>, meta_name: &str) -> Option<Visibility> {
-    let meta = attr?;
+pub fn parse_visibility(attr: Option<&Meta>, meta_name: &str) -> syn::Result<Option<Visibility>> {
+    let meta = match attr {
+        Some(m) => m,
+        None => return Ok(None),
+    };
     let Meta::NameValue(MetaNameValue { value, path, .. }) = meta else {
-        return None;
+        return Ok(None);
     };
 
     if !path.is_ident(meta_name) {
-        return None;
+        return Ok(None);
     }
 
-    let value_str = expr_to_string(value)?;
-    let vis_str = value_str.split(' ').find(|v| *v != "with_prefix")?;
+    let value_str = match expr_to_string(value) {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let vis_str = match value_str.split(' ').find(|v| *v != "with_prefix") {
+        Some(v) => v,
+        None => return Ok(None),
+    };
 
-    Some(parse_vis_str(vis_str, value.span()))
+    parse_vis_str(vis_str, value.span()).map(Some)
 }
 
 /// Some users want legacy/compatibility.
 /// (Getters are often prefixed with `get_`)
-fn has_prefix_attr(f: &Field, params: &GenParams) -> bool {
+fn has_prefix_attr(f: &Field, params: &GenParams) -> syn::Result<bool> {
     // helper function to check if meta has `with_prefix` attribute
     let meta_has_prefix = |meta: &Meta| -> bool {
         if let Meta::NameValue(name_value) = meta
@@ -107,10 +119,13 @@ fn has_prefix_attr(f: &Field, params: &GenParams) -> bool {
         false
     };
 
-    let field_attr_has_prefix = f
+    let field_attrs = f
         .attrs
         .iter()
-        .filter_map(|attr| parse_attr(attr, params.mode))
+        .filter_map(|attr| parse_attr(attr, params.mode).transpose())
+        .collect::<syn::Result<Vec<_>>>()?;
+    let field_attr_has_prefix = field_attrs
+        .into_iter()
         .find(|meta| {
             meta.path().is_ident("get")
                 || meta.path().is_ident("get_clone")
@@ -122,16 +137,16 @@ fn has_prefix_attr(f: &Field, params: &GenParams) -> bool {
 
     let global_attr_has_prefix = params.global_attr.as_ref().is_some_and(meta_has_prefix);
 
-    field_attr_has_prefix || global_attr_has_prefix
+    Ok(field_attr_has_prefix || global_attr_has_prefix)
 }
 
-pub fn implement(field: &Field, params: &GenParams) -> TokenStream2 {
+pub fn implement(field: &Field, params: &GenParams) -> syn::Result<TokenStream2> {
     let field_name = field
         .ident
         .clone()
-        .unwrap_or_else(|| abort!(field.span(), "Expected the field to have a name"));
+        .ok_or_else(|| syn::Error::new(field.span(), "Expected the field to have a name"))?;
 
-    let fn_name = if !has_prefix_attr(field, params)
+    let fn_name = if !has_prefix_attr(field, params)?
         && (params.mode.is_get())
         && params.mode.suffix().is_empty()
         && field_name.to_string().starts_with("r#")
@@ -141,7 +156,7 @@ pub fn implement(field: &Field, params: &GenParams) -> TokenStream2 {
         Ident::new(
             &format!(
                 "{}{}{}{}",
-                if has_prefix_attr(field, params) && (params.mode.is_get()) {
+                if has_prefix_attr(field, params)? && (params.mode.is_get()) {
                     "get_"
                 } else {
                     ""
@@ -160,154 +175,144 @@ pub fn implement(field: &Field, params: &GenParams) -> TokenStream2 {
     let attr = field
         .attrs
         .iter()
-        .filter_map(|v| parse_attr(v, params.mode))
+        .filter_map(|v| parse_attr(v, params.mode).transpose())
         .next_back()
+        .transpose()?
         .or_else(|| params.global_attr.clone());
 
-    let visibility = parse_visibility(attr.as_ref(), params.mode.name());
+    let visibility = parse_visibility(attr.as_ref(), params.mode.name())?;
     match attr {
         // Generate nothing for skipped field
-        Some(meta) if meta.path().is_ident("skip") => quote! {},
+        Some(meta) if meta.path().is_ident("skip") => Ok(quote! {}),
         Some(_) => match params.mode {
-            Get => {
-                quote! {
-                    #(#doc)*
-                    #[inline(always)]
-                    #visibility fn #fn_name(&self) -> &#ty {
-                        &self.#field_name
-                    }
+            Get => Ok(quote! {
+                #(#doc)*
+                #[inline(always)]
+                #visibility fn #fn_name(&self) -> &#ty {
+                    &self.#field_name
                 }
-            }
-            GetClone => {
-                quote! {
-                    #(#doc)*
-                    #[inline(always)]
-                    #visibility fn #fn_name(&self) -> #ty {
-                        self.#field_name.clone()
-                    }
+            }),
+            GetClone => Ok(quote! {
+                #(#doc)*
+                #[inline(always)]
+                #visibility fn #fn_name(&self) -> #ty {
+                    self.#field_name.clone()
                 }
-            }
-            GetCopy => {
-                quote! {
-                    #(#doc)*
-                    #[inline(always)]
-                    #visibility fn #fn_name(&self) -> #ty {
-                        self.#field_name
-                    }
+            }),
+            GetCopy => Ok(quote! {
+                #(#doc)*
+                #[inline(always)]
+                #visibility fn #fn_name(&self) -> #ty {
+                    self.#field_name
                 }
-            }
-            Set => {
-                quote! {
-                    #(#doc)*
-                    #[inline(always)]
-                    #visibility fn #fn_name(&mut self, val: #ty) -> &mut Self {
-                        self.#field_name = val;
-                        self
-                    }
+            }),
+            Set => Ok(quote! {
+                #(#doc)*
+                #[inline(always)]
+                #visibility fn #fn_name(&mut self, val: #ty) -> &mut Self {
+                    self.#field_name = val;
+                    self
                 }
-            }
-            GetMut => {
-                quote! {
-                    #(#doc)*
-                    #[inline(always)]
-                    #visibility fn #fn_name(&mut self) -> &mut #ty {
-                        &mut self.#field_name
-                    }
+            }),
+            GetMut => Ok(quote! {
+                #(#doc)*
+                #[inline(always)]
+                #visibility fn #fn_name(&mut self) -> &mut #ty {
+                    &mut self.#field_name
                 }
-            }
-            SetWith => {
-                quote! {
-                    #(#doc)*
-                    #[inline(always)]
-                    #visibility fn #fn_name(mut self, val: #ty) -> Self {
-                        self.#field_name = val;
-                        self
-                    }
+            }),
+            SetWith => Ok(quote! {
+                #(#doc)*
+                #[inline(always)]
+                #visibility fn #fn_name(mut self, val: #ty) -> Self {
+                    self.#field_name = val;
+                    self
                 }
-            }
+            }),
         },
-        None => quote! {},
+        None => Ok(quote! {}),
     }
 }
 
-pub fn implement_for_unnamed(field: &Field, params: &GenParams) -> TokenStream2 {
+pub fn implement_for_unnamed(field: &Field, params: &GenParams) -> syn::Result<TokenStream2> {
     let doc = field.attrs.iter().filter(|v| v.meta.path().is_ident("doc"));
     let attr = field
         .attrs
         .iter()
-        .filter_map(|v| parse_attr(v, params.mode))
+        .filter_map(|v| parse_attr(v, params.mode).transpose())
         .next_back()
+        .transpose()?
         .or_else(|| params.global_attr.clone());
     let ty = field.ty.clone();
-    let visibility = parse_visibility(attr.as_ref(), params.mode.name());
+    let visibility = parse_visibility(attr.as_ref(), params.mode.name())?;
 
     match attr {
         // Generate nothing for skipped field
-        Some(meta) if meta.path().is_ident("skip") => quote! {},
+        Some(meta) if meta.path().is_ident("skip") => Ok(quote! {}),
         Some(_) => match params.mode {
             Get => {
                 let fn_name = Ident::new("get", Span::call_site());
-                quote! {
+                Ok(quote! {
                     #(#doc)*
                     #[inline(always)]
                     #visibility fn #fn_name(&self) -> &#ty {
                         &self.0
                     }
-                }
+                })
             }
             GetClone => {
                 let fn_name = Ident::new("get", Span::call_site());
-                quote! {
+                Ok(quote! {
                     #(#doc)*
                     #[inline(always)]
                     #visibility fn #fn_name(&self) -> #ty {
                         self.0.clone()
                     }
-                }
+                })
             }
             GetCopy => {
                 let fn_name = Ident::new("get", Span::call_site());
-                quote! {
+                Ok(quote! {
                     #(#doc)*
                     #[inline(always)]
                     #visibility fn #fn_name(&self) -> #ty {
                         self.0
                     }
-                }
+                })
             }
             Set => {
                 let fn_name = Ident::new("set", Span::call_site());
-                quote! {
+                Ok(quote! {
                     #(#doc)*
                     #[inline(always)]
                     #visibility fn #fn_name(&mut self, val: #ty) -> &mut Self {
                         self.0 = val;
                         self
                     }
-                }
+                })
             }
             GetMut => {
                 let fn_name = Ident::new("get_mut", Span::call_site());
-                quote! {
+                Ok(quote! {
                     #(#doc)*
                     #[inline(always)]
                     #visibility fn #fn_name(&mut self) -> &mut #ty {
                         &mut self.0
                     }
-                }
+                })
             }
             SetWith => {
                 let fn_name = Ident::new("set_with", Span::call_site());
-                quote! {
+                Ok(quote! {
                     #(#doc)*
                     #[inline(always)]
                     #visibility fn #fn_name(mut self, val: #ty) -> Self {
                         self.0 = val;
                         self
                     }
-                }
+                })
             }
         },
-        None => quote! {},
+        None => Ok(quote! {}),
     }
 }
