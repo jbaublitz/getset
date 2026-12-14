@@ -263,144 +263,115 @@ let tup = CopyUnaryTuple(42);
 #[macro_use]
 extern crate quote;
 
-use std::{cell::RefCell, panic::UnwindSafe};
-
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use syn::{parse_macro_input, spanned::Spanned, DataStruct, DeriveInput, Meta};
 
 use crate::generate::{GenMode, GenParams};
 
-#[macro_use]
-mod macros;
 mod generate;
 
-// Temporary workaround for deprecation of proc-macro-error2. This will be fixed once
-// Diagnostic is stabilized upstream.
-thread_local! {
-    static ERROR_REPORTING: RefCell<Option<TokenStream2>> = const { RefCell::new(None) };
-}
-
-fn wrap_panic<F>(input: TokenStream, f: F) -> TokenStream
-where
-    F: UnwindSafe + Fn(TokenStream) -> TokenStream,
-{
-    match std::panic::catch_unwind(move || f(input)) {
-        Ok(ts) => ts,
-        Err(_) => ERROR_REPORTING.with(|o| match o.borrow_mut().take() {
-            Some(ts) => ts.clone().into(),
-            None => quote!(compile_error!("No info set for panic")).into(),
-        }),
-    }
+macro_rules! handle_syn_error {
+    ($expr:expr) => {
+        match $expr {
+            Ok(inner) => inner,
+            Err(e) => return e.into_compile_error().into(),
+        }
+    };
 }
 
 #[proc_macro_derive(Getters, attributes(get, with_prefix, getset))]
 pub fn getters(input: TokenStream) -> TokenStream {
-    wrap_panic(input, getters_impl)
-}
-
-fn getters_impl(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
     let params = GenParams {
         mode: GenMode::Get,
-        global_attr: parse_global_attr(&ast.attrs, GenMode::Get),
+        global_attr: handle_syn_error!(parse_global_attr(&ast.attrs, GenMode::Get)),
     };
 
-    produce(&ast, &params).into()
+    handle_syn_error!(produce(&ast, &params)).into()
 }
 
 #[proc_macro_derive(CloneGetters, attributes(get_clone, with_prefix, getset))]
 pub fn clone_getters(input: TokenStream) -> TokenStream {
-    wrap_panic(input, clone_getters_impl)
-}
-
-fn clone_getters_impl(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
     let params = GenParams {
         mode: GenMode::GetClone,
-        global_attr: parse_global_attr(&ast.attrs, GenMode::GetClone),
+        global_attr: handle_syn_error!(parse_global_attr(&ast.attrs, GenMode::GetClone)),
     };
 
-    produce(&ast, &params).into()
+    handle_syn_error!(produce(&ast, &params)).into()
 }
 
 #[proc_macro_derive(CopyGetters, attributes(get_copy, with_prefix, getset))]
 pub fn copy_getters(input: TokenStream) -> TokenStream {
-    wrap_panic(input, copy_getters_impl)
-}
-
-fn copy_getters_impl(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
     let params = GenParams {
         mode: GenMode::GetCopy,
-        global_attr: parse_global_attr(&ast.attrs, GenMode::GetCopy),
+        global_attr: handle_syn_error!(parse_global_attr(&ast.attrs, GenMode::GetCopy)),
     };
 
-    produce(&ast, &params).into()
+    handle_syn_error!(produce(&ast, &params)).into()
 }
 
 #[proc_macro_derive(MutGetters, attributes(get_mut, getset))]
 pub fn mut_getters(input: TokenStream) -> TokenStream {
-    wrap_panic(input, mut_getters_impl)
-}
-
-fn mut_getters_impl(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
     let params = GenParams {
         mode: GenMode::GetMut,
-        global_attr: parse_global_attr(&ast.attrs, GenMode::GetMut),
+        global_attr: handle_syn_error!(parse_global_attr(&ast.attrs, GenMode::GetMut)),
     };
 
-    produce(&ast, &params).into()
+    handle_syn_error!(produce(&ast, &params)).into()
 }
 
 #[proc_macro_derive(Setters, attributes(set, getset))]
 pub fn setters(input: TokenStream) -> TokenStream {
-    wrap_panic(input, setters_impl)
-}
-
-fn setters_impl(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
     let params = GenParams {
         mode: GenMode::Set,
-        global_attr: parse_global_attr(&ast.attrs, GenMode::Set),
+        global_attr: handle_syn_error!(parse_global_attr(&ast.attrs, GenMode::Set)),
     };
 
-    produce(&ast, &params).into()
+    handle_syn_error!(produce(&ast, &params)).into()
 }
 
 #[proc_macro_derive(WithSetters, attributes(set_with, getset))]
 pub fn with_setters(input: TokenStream) -> TokenStream {
-    wrap_panic(input, with_setters_impl)
-}
-
-fn with_setters_impl(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
     let params = GenParams {
         mode: GenMode::SetWith,
-        global_attr: parse_global_attr(&ast.attrs, GenMode::SetWith),
+        global_attr: handle_syn_error!(parse_global_attr(&ast.attrs, GenMode::SetWith)),
     };
 
-    produce(&ast, &params).into()
+    handle_syn_error!(produce(&ast, &params)).into()
 }
 
-fn parse_global_attr(attrs: &[syn::Attribute], mode: GenMode) -> Option<Meta> {
-    attrs.iter().filter_map(|v| parse_attr(v, mode)).next_back()
+fn parse_global_attr(attrs: &[syn::Attribute], mode: GenMode) -> syn::Result<Option<Meta>> {
+    attrs
+        .iter()
+        .filter_map(|v| parse_attr(v, mode).transpose())
+        .next_back()
+        .transpose()
 }
 
-fn parse_attr(attr: &syn::Attribute, mode: GenMode) -> Option<syn::Meta> {
+fn parse_attr(attr: &syn::Attribute, mode: GenMode) -> syn::Result<Option<syn::Meta>> {
     use syn::{punctuated::Punctuated, Token};
 
     if attr.path().is_ident("getset") {
         let meta_list =
             match attr.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated) {
                 Ok(list) => list,
-                Err(e) => abort!(attr.span(), "Failed to parse getset attribute: {}", e),
+                Err(e) => {
+                    return Err(syn::Error::new(
+                        attr.span(),
+                        format!("Failed to parse getset attribute: {}", e),
+                    ));
+                }
             };
 
         let (last, skip, mut collected) = meta_list
             .into_iter()
-            .inspect(|meta| {
+            .map(|meta| {
                 if !(meta.path().is_ident("get")
                     || meta.path().is_ident("get_clone")
                     || meta.path().is_ident("get_copy")
@@ -409,47 +380,53 @@ fn parse_attr(attr: &syn::Attribute, mode: GenMode) -> Option<syn::Meta> {
                     || meta.path().is_ident("set_with")
                     || meta.path().is_ident("skip"))
                 {
-                    abort!(meta.path().span(), "unknown setter or getter")
+                    Err(syn::Error::new(
+                        meta.path().span(),
+                        "unknown setter or getter",
+                    ))
+                } else {
+                    Ok(meta)
                 }
             })
-            .fold(
+            .try_fold::<_, _, Result<_, syn::Error>>(
                 (None, None, Vec::new()),
-                |(last, skip, mut collected), meta| {
+                |(last, skip, mut collected), meta_res| {
+                    let meta = meta_res?;
                     if meta.path().is_ident(mode.name()) {
-                        (Some(meta), skip, collected)
+                        Ok((Some(meta), skip, collected))
                     } else if meta.path().is_ident("skip") {
-                        (last, Some(meta), collected)
+                        Ok((last, Some(meta), collected))
                     } else {
                         collected.push(meta);
-                        (last, skip, collected)
+                        Ok((last, skip, collected))
                     }
                 },
-            );
+            )?;
 
         if skip.is_some() {
             // Check if there is any setter or getter used with skip, which is
             // forbidden.
             if last.is_none() && collected.is_empty() {
-                skip
+                Ok(skip)
             } else {
-                abort!(
+                Err(syn::Error::new(
                     last.or_else(|| collected.pop()).unwrap().path().span(),
-                    "use of setters and getters with skip is invalid"
-                );
+                    "use of setters and getters with skip is invalid",
+                ))
             }
         } else {
-            last
+            Ok(last)
         }
     } else if attr.path().is_ident(mode.name()) {
         // If skip is not used, return the last occurrence of matching
         // setter/getter, if there is any.
-        attr.meta.clone().into()
+        Ok(Some(attr.meta.clone()))
     } else {
-        None
+        Ok(None)
     }
 }
 
-fn produce(ast: &DeriveInput, params: &GenParams) -> TokenStream2 {
+fn produce(ast: &DeriveInput, params: &GenParams) -> syn::Result<TokenStream2> {
     let name = &ast.ident;
     let generics = &ast.generics;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
@@ -459,28 +436,34 @@ fn produce(ast: &DeriveInput, params: &GenParams) -> TokenStream2 {
         // Handle unary struct
         if matches!(fields, syn::Fields::Unnamed(_)) {
             if fields.len() != 1 {
-                abort_call_site!("Only support unary struct!");
+                return Err(syn::Error::new(fields.span(), "Only support unary struct!"));
             }
             // This unwrap is safe because we know there is exactly one field
             let field = fields.iter().next().unwrap();
-            let generated = generate::implement_for_unnamed(field, params);
+            let generated = generate::implement_for_unnamed(field, params)?;
 
-            quote! {
+            Ok(quote! {
                 impl #impl_generics #name #ty_generics #where_clause {
                     #generated
                 }
-            }
+            })
         } else {
-            let generated = fields.iter().map(|f| generate::implement(f, params));
+            let generated = fields
+                .iter()
+                .map(|f| generate::implement(f, params))
+                .collect::<syn::Result<Vec<_>>>()?;
 
-            quote! {
+            Ok(quote! {
                 impl #impl_generics #name #ty_generics #where_clause {
                     #(#generated)*
                 }
-            }
+            })
         }
     } else {
         // Nope. This is an Enum. We cannot handle these!
-        abort_call_site!("#[derive(Getters)] is only defined for structs, not for enums!");
+        Err(syn::Error::new(
+            name.span(),
+            "#[derive(Getters)] is only defined for structs, not for enums!",
+        ))
     }
 }
