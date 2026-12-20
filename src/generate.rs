@@ -98,12 +98,23 @@ pub fn parse_visibility(attr: Option<&Meta>, meta_name: &str) -> syn::Result<Opt
         Some(v) => v,
         None => return Ok(None),
     };
-    let vis_str = match value_str.split(' ').find(|v| *v != "with_prefix") {
-        Some(v) => v,
+    let mut parts = value_str.split(' ');
+    let mut vis_str = match parts.find(|v| *v != "with_prefix") {
+        Some(v) => v.to_string(),
         None => return Ok(None),
     };
+    // `pub(in path)` contains a space: extend until the parentheses are closed.
+    while vis_str.matches('(').count() > vis_str.matches(')').count() {
+        match parts.next() {
+            Some(v) => {
+                vis_str.push(' ');
+                vis_str.push_str(v);
+            }
+            None => break,
+        }
+    }
 
-    parse_vis_str(vis_str, value.span()).map(Some)
+    parse_vis_str(&vis_str, value.span()).map(Some)
 }
 
 /// Some users want legacy/compatibility.
